@@ -1,0 +1,67 @@
+name: Daily LLM Inference & Systems Papers
+
+on:
+  schedule:
+    # UTC 02:00 = 北京时间 (Asia/Shanghai) 每天 10:00
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: '主回溯天数（默认 2 天，兼容 arXiv 时区延迟）'
+        required: false
+        default: '2'
+        type: string
+      max_papers:
+        description: '精选论文数量（默认 6 篇）'
+        required: false
+        default: '6'
+        type: string
+      dry_run:
+        description: '仅生成日报不推送飞书（调试用）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Fetch, curate, and push daily papers to Feishu
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          FEISHU_KEYWORD: ${{ secrets.FEISHU_KEYWORD }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          INPUT_DAYS: ${{ inputs.days || '2' }}
+          INPUT_MAX_PAPERS: ${{ inputs.max_papers || '6' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          ARGS="--days ${INPUT_DAYS} --max-papers ${INPUT_MAX_PAPERS} --output-dir output"
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            ARGS="${ARGS} --dry-run"
+          fi
+          python3 scripts/run_daily_digest.py ${ARGS}
+
+      - name: Upload daily digest artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llm-inference-digest-${{ github.run_number }}
+          path: output/
+          retention-days: 30
+          if-no-files-found: ignore
