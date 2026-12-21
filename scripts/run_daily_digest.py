@@ -543,18 +543,18 @@ def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
         "综合评估技术创新性、量化加速/显存收益、研究机构/作者影响力、开源代码及社区热度。\n\n"
         "严格返回如下 JSON 结构（不要包含任何 Markdown 代码块以外的解释文字）：\n"
         "{\n"
-        '  "summary": "2-3句中文总览，概括今日精选论文数量及主要技术热点",\n',
-        '  "papers": [\n',
-        "    {\n",
-        '      "arxiv_id": "原候选中的 arxiv_id",\n',
-        '      "title_zh": "精准中文译题",\n',
-        '      "authors_or_org": "主要机构（优先）或前两位作者等",\n',
-        '      "tags": ["1-3个简短中文或英文技术标签，如 KV Cache、量化、Serving"],\n',
-        '      "highlights": "2-3句中文精炼总结核心方法与摘要中提到的具体加速/显存/吞吐指标",\n',
-        '      "why_read": "1句中文推荐理由（工程落地价值或学术突破点）"\n',
-        "    }\n",
-        "  ]\n",
-        "}\n\n",
+        '  "summary": "2-3句中文总览，概括今日精选论文数量及主要技术热点",\n'
+        '  "papers": [\n'
+        "    {\n"
+        '      "arxiv_id": "原候选中的 arxiv_id",\n'
+        '      "title_zh": "精准中文译题",\n'
+        '      "authors_or_org": "主要机构（优先）或前两位作者等",\n'
+        '      "tags": ["1-3个简短中文或英文技术标签，如 KV Cache、量化、Serving"],\n'
+        '      "highlights": "2-3句中文精炼总结核心方法与摘要中提到的具体加速/显存/吞吐指标",\n'
+        '      "why_read": "1句中文推荐理由（工程落地价值或学术突破点）"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
         f"候选论文 JSON：\n{json.dumps(compact_candidates, ensure_ascii=False)}"
     )
 
