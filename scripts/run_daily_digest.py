@@ -5,8 +5,10 @@ Daily LLM Inference Optimization & Systems Paper Digest for GitHub Actions.
 Zero external dependencies (Python 3.11+ standard library only):
 1. Fetches recent papers from arXiv API and HuggingFace Daily Papers API.
 2. Filters & ranks papers focused on LLM inference optimization & systems.
-3. Optionally calls an OpenAI-compatible LLM API (DeepSeek / Gemini / OpenAI / Qwen)
-   to perform strict quality curation and generate concise Chinese summaries;
+3. Optionally calls the Google Gemini API (GEMINI_API_KEY): dynamically queries
+   `v1beta/models` on each run to discover callable models, scores and ranks them
+   (generation, capability tier, context window, stability), and picks the best
+   available model with automatic fallback down the ranked list;
    falls back gracefully to deterministic scoring + English/HF summaries if no API key is set.
 4. Pushes a formatted Interactive Card to a Feishu group custom bot webhook.
 """
@@ -378,13 +380,130 @@ def fetch_candidates(days: int, fallback_days: int, limit: int = 25) -> dict:
     }
 
 
+FALLBACK_GEMINI_MODELS = ["gemini-4-carbon", "gemini-4-neon", "gemini-helium", "gemini-2.5-flash"]
+
+EXCLUDED_MODEL_SUBSTRINGS = (
+    "embedding", "imagen", "veo", "tts", "audio", "live", "robotics",
+    "computer-use", "aqa", "bisection", "learnlm", "gemma", "vision",
+)
+
+
+def score_gemini_model(model_info: dict) -> tuple[float, str]:
+    """Score a Gemini model entry from v1beta/models for academic paper curation."""
+    raw_name = (model_info.get("name") or "").strip()
+    model_id = raw_name.removeprefix("models/")
+    mid = model_id.lower()
+
+    # Determine generation version
+    gen = 0.0
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
+    if m:
+        gen = float(m.group(1))
+    elif any(k in mid for k in ("carbon", "neon", "helium", "hydrogen", "argon")):
+        # Gemini 4 family unnumbered identifiers (e.g., gemini-helium)
+        gen = 4.0
+
+    # Capability tier preference for research curation + Chinese summarization
+    tier = 10.0
+    if "carbon" in mid:
+        tier = 45.0
+    elif "neon" in mid:
+        tier = 42.0
+    elif "helium" in mid:
+        tier = 38.0
+    elif "pro" in mid:
+        tier = 34.0
+    elif "flash-lite" in mid or "8b" in mid or "nano" in mid:
+        tier = 16.0
+    elif "flash" in mid:
+        tier = 28.0
+    elif "hydrogen" in mid:
+        tier = 25.0
+
+    # Stability & freshness bonus
+    stability = 0.0
+    if "latest" in mid:
+        stability += 3.0
+    if "exp" in mid:
+        stability -= 4.0
+    elif "preview" in mid:
+        stability -= 1.0
+    if re.search(r"-\d{3}$", mid):
+        stability -= 1.5  # prefer canonical alias over pinned legacy revision
+
+    # Context & output capacity bonus
+    in_limit = int(model_info.get("inputTokenLimit") or 0)
+    out_limit = int(model_info.get("outputTokenLimit") or 0)
+    cap_bonus = (2.0 if in_limit >= 500_000 else 0.0) + (1.0 if out_limit >= 8_192 else 0.0)
+
+    total = round(gen * 100.0 + tier + stability + cap_bonus, 2)
+    return total, model_id
+
+
+def discover_gemini_models(api_key: str) -> list[tuple[str, float]]:
+    """Query v1beta/models and return callable Gemini models ranked best-first."""
+    discovered: list[dict] = []
+    page_token = ""
+    for _ in range(3):
+        query = {"pageSize": "100"}
+        if page_token:
+            query["pageToken"] = page_token
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?{urllib.parse.urlencode(query)}"
+        raw = http_request(url, headers={"x-goog-api-key": api_key}, timeout=20, retries=2)
+        data = json.loads(raw.decode("utf-8"))
+        discovered.extend(data.get("models") or [])
+        page_token = (data.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
+
+    ranked: list[tuple[float, str]] = []
+    seen: set[str] = set()
+    for m in discovered:
+        methods = m.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        model_id = (m.get("name") or "").strip().removeprefix("models/")
+        mid = model_id.lower()
+        if not mid or "gemini" not in mid:
+            continue
+        if any(bad in mid for bad in EXCLUDED_MODEL_SUBSTRINGS):
+            continue
+        if model_id in seen:
+            continue
+        seen.add(model_id)
+        sc, _ = score_gemini_model(m)
+        ranked.append((sc, model_id))
+
+    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [(mid, sc) for sc, mid in ranked]
+
+
 def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
-    api_key = os.environ.get("LLM_API_KEY", "").strip()
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
 
-    base_url = (os.environ.get("LLM_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/")
-    model = (os.environ.get("LLM_MODEL") or "gpt-4o-mini").strip()
+    configured_model = os.environ.get("GEMINI_MODEL", "").strip()
+    model_chain: list[str] = []
+    if configured_model:
+        model_chain.append(configured_model)
+
+    try:
+        discovered = discover_gemini_models(api_key)
+        if discovered:
+            top_preview = ", ".join(f"{m}({sc})" for m, sc in discovered[:6])
+            print(f"[info] Discovered {len(discovered)} callable Gemini models; top ranked: {top_preview}")
+            for m, _ in discovered[:6]:
+                if m not in model_chain:
+                    model_chain.append(m)
+        else:
+            print("[warn] Gemini models.list returned no matching generateContent models.", file=sys.stderr)
+    except Exception as e:
+        print(f"[warn] Failed to query Gemini available models ({e}); using fallback list.", file=sys.stderr)
+
+    for fallback_m in FALLBACK_GEMINI_MODELS:
+        if fallback_m not in model_chain:
+            model_chain.append(fallback_m)
 
     candidates = candidate_bundle["candidates"]
     if not candidates:
@@ -392,7 +511,7 @@ def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
             "date": candidate_bundle["target_date"],
             "summary": f"{candidate_bundle['window_note']}，暂未检索到符合大模型推理优化与系统方向的新论文。",
             "papers": [],
-            "curated_by": f"llm:{model}",
+            "curated_by": f"gemini:{model_chain[0]}",
         }
 
     compact_candidates = [
@@ -424,50 +543,59 @@ def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
         "综合评估技术创新性、量化加速/显存收益、研究机构/作者影响力、开源代码及社区热度。\n\n"
         "严格返回如下 JSON 结构（不要包含任何 Markdown 代码块以外的解释文字）：\n"
         "{\n"
-        '  "summary": "2-3句中文总览，概括今日精选论文数量及主要技术热点",\n'
-        '  "papers": [\n'
-        "    {\n"
-        '      "arxiv_id": "原候选中的 arxiv_id",\n'
-        '      "title_zh": "精准中文译题",\n'
-        '      "authors_or_org": "主要机构（优先）或前两位作者等",\n'
-        '      "tags": ["1-3个简短中文或英文技术标签，如 KV Cache、量化、Serving"],\n'
-        '      "highlights": "2-3句中文精炼总结核心方法与摘要中提到的具体加速/显存/吞吐指标",\n'
-        '      "why_read": "1句中文推荐理由（工程落地价值或学术突破点）"\n'
-        "    }\n"
-        "  ]\n"
-        "}\n\n"
+        '  "summary": "2-3句中文总览，概括今日精选论文数量及主要技术热点",\n',
+        '  "papers": [\n',
+        "    {\n",
+        '      "arxiv_id": "原候选中的 arxiv_id",\n',
+        '      "title_zh": "精准中文译题",\n',
+        '      "authors_or_org": "主要机构（优先）或前两位作者等",\n',
+        '      "tags": ["1-3个简短中文或英文技术标签，如 KV Cache、量化、Serving"],\n',
+        '      "highlights": "2-3句中文精炼总结核心方法与摘要中提到的具体加速/显存/吞吐指标",\n',
+        '      "why_read": "1句中文推荐理由（工程落地价值或学术突破点）"\n',
+        "    }\n",
+        "  ]\n",
+        "}\n\n",
         f"候选论文 JSON：\n{json.dumps(compact_candidates, ensure_ascii=False)}"
     )
 
     body = json.dumps({
-        "model": model,
-        "temperature": 0.2,
-        "response_format": {"type": "json_object"},
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
     }).encode("utf-8")
 
-    try:
-        raw = http_request(
-            f"{base_url}/chat/completions",
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            timeout=90,
-            retries=2,
-        )
-        resp = json.loads(raw.decode("utf-8"))
-        content = resp["choices"][0]["message"]["content"].strip()
-        # Strip optional ```json ... ``` wrapper
-        content = re.sub(r"^```(?:json)?\s*", "", content)
-        content = re.sub(r"\s*```$", "", content)
-        parsed = json.loads(content)
-    except Exception as e:
-        print(f"[warn] LLM curation failed ({model}), falling back to deterministic mode: {e}", file=sys.stderr)
+    parsed = None
+    used_model = model_chain[0]
+    for model in model_chain:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model, safe='')}:generateContent"
+        try:
+            raw = http_request(
+                endpoint,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                timeout=120,
+                retries=2,
+            )
+            resp = json.loads(raw.decode("utf-8"))
+            parts = resp["candidates"][0]["content"]["parts"]
+            content = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            content = re.sub(r"^```(?:json)?\s*", "", content)
+            content = re.sub(r"\s*```$", "", content)
+            parsed = json.loads(content)
+            used_model = model
+            break
+        except Exception as e:
+            print(f"[warn] Gemini curation failed for {model}: {e}", file=sys.stderr)
+            continue
+
+    if parsed is None:
+        print("[warn] All Gemini models failed, falling back to deterministic mode.", file=sys.stderr)
         return None
 
     by_id = {c["arxiv_id"]: c for c in candidates}
@@ -495,7 +623,7 @@ def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
         "date": candidate_bundle["target_date"],
         "summary": (parsed.get("summary") or f"{candidate_bundle['window_note']}，精选 {len(enriched_papers)} 篇高相关论文。").strip(),
         "papers": enriched_papers,
-        "curated_by": f"llm:{model}",
+        "curated_by": f"gemini:{used_model}",
     }
 
 
@@ -536,7 +664,7 @@ def curate_deterministic(candidate_bundle: dict, max_papers: int) -> dict:
         "date": candidate_bundle["target_date"],
         "summary": (
             f"{candidate_bundle['window_note']}，按推理优化与系统相关性、社区热度与开源信号自动精选 {len(papers)} 篇论文。"
-            "（在 GitHub Secrets 中配置 `LLM_API_KEY` 可升级为中文精炼总结与深度筛选）"
+            "（在 GitHub Secrets 中配置 `GEMINI_API_KEY` 可升级为中文精炼总结与深度筛选）"
         ),
         "papers": papers,
         "curated_by": "heuristic",
