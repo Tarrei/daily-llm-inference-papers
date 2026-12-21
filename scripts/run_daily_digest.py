@@ -478,6 +478,16 @@ def discover_gemini_models(api_key: str) -> list[tuple[str, float]]:
     return [(mid, sc) for sc, mid in ranked]
 
 
+def clean_latex_text(s: str) -> str:
+    """Clean simple inline LaTeX tokens (e.g. 24$\\times$) into Feishu-friendly text."""
+    if not s:
+        return ""
+    s = re.sub(r"\$\s*([0-9.]+)\s*\\times\s*\$", r"\1×", s)
+    s = s.replace(r"$\times$", "×").replace(r"\times", "×")
+    s = s.replace(r"$\sim$", "~").replace(r"\%", "%")
+    return s.strip()
+
+
 def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -541,17 +551,23 @@ def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
         f"目标日期：{candidate_bundle['target_date']}（{candidate_bundle['window_note']}）\n"
         f"请从以下候选论文中精选最多 {max_papers} 篇最高质量论文（若真正强相关高质量论文不足 {max_papers} 篇，宁缺毋滥），"
         "综合评估技术创新性、量化加速/显存收益、研究机构/作者影响力、开源代码及社区热度。\n\n"
+        "写作要求（非常重要）：\n"
+        "- 全程使用简洁、易读的纯中文描述（专业术语如 KV Cache、FP4、TTFT、MoE 可保留，但不要整句写英文，不要输出 LaTeX 符号如 $\\times$，请统一写成 2.4×、降低 45%）。\n"
+        "- `highlights`（核心亮点）：控制在 1–2 句精炼中文（约 40–80 字），直接说清「解决什么瓶颈 + 核心方法/系统设计」。\n"
+        "- `perf_gain`（优化效果）：专门提炼并突出量化性能收益（如吞吐/速度提升倍数、TTFT/TPOT 延迟降幅、显存/通信/能耗节省比例、精度保持情况）；若摘要未给出具体数字，则简明写出核心收益方向。\n"
+        "- `why_read`（推荐理由）：1 句不超过 35 字的中文点评（点明工程落地价值或学术突破）。\n\n"
         "严格返回如下 JSON 结构（不要包含任何 Markdown 代码块以外的解释文字）：\n"
         "{\n"
-        '  "summary": "2-3句中文总览，概括今日精选论文数量及主要技术热点",\n'
+        '  "summary": "2句精炼中文总览，概括今日精选论文数量及核心技术热点",\n'
         '  "papers": [\n'
         "    {\n"
         '      "arxiv_id": "原候选中的 arxiv_id",\n'
         '      "title_zh": "精准中文译题",\n'
         '      "authors_or_org": "主要机构（优先）或前两位作者等",\n'
-        '      "tags": ["1-3个简短中文或英文技术标签，如 KV Cache、量化、Serving"],\n'
-        '      "highlights": "2-3句中文精炼总结核心方法与摘要中提到的具体加速/显存/吞吐指标",\n'
-        '      "why_read": "1句中文推荐理由（工程落地价值或学术突破点）"\n'
+        '      "tags": ["1-3个简短技术标签，如 KV Cache、量化、Serving"],\n'
+        '      "highlights": "1-2句简明中文，讲清核心思路与系统方法（40-80字）",\n'
+        '      "perf_gain": "突出量化优化效果，如：吞吐提升 2.3×，TTFT 降低 48%，KV 显存减少 60% 且精度几乎无损",\n'
+        '      "why_read": "1句简短中文推荐理由（<=35字）"\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
@@ -608,13 +624,14 @@ def curate_with_llm(candidate_bundle: dict, max_papers: int) -> dict | None:
         enriched_papers.append({
             "arxiv_id": aid,
             "title": src["title"],
-            "title_zh": (item.get("title_zh") or "").strip(),
+            "title_zh": clean_latex_text(item.get("title_zh") or ""),
             "url": src["url"],
             "published_cst": src["published_cst"],
             "authors_or_org": (item.get("authors_or_org") or src["organization"] or ", ".join(src["authors"][:3])).strip(),
             "tags": item.get("tags") or infer_tags(src["title"], src["abstract"]),
-            "highlights": (item.get("highlights") or "").strip(),
-            "why_read": (item.get("why_read") or "").strip(),
+            "highlights": clean_latex_text(item.get("highlights") or ""),
+            "perf_gain": clean_latex_text(item.get("perf_gain") or ""),
+            "why_read": clean_latex_text(item.get("why_read") or ""),
             "code_url": src["code_url"],
             "hf_upvotes": src["hf_upvotes"],
         })
@@ -713,9 +730,11 @@ def build_feishu_card(digest: dict, keyword: str = "") -> dict:
                 lines.append(" | ".join(meta))
 
             if p.get("highlights"):
-                lines.append(f"**核心亮点**：{p['highlights']}")
+                lines.append(f"💡 **核心亮点**：{p['highlights']}")
+            if p.get("perf_gain"):
+                lines.append(f"⚡ **优化效果**：**{p['perf_gain']}**")
             if p.get("why_read"):
-                lines.append(f"**推荐理由**：{p['why_read']}")
+                lines.append(f"📌 **推荐理由**：{p['why_read']}")
 
             elements.append({"tag": "markdown", "content": "\n".join(lines)})
             if idx < len(papers):
@@ -755,6 +774,8 @@ def render_markdown(digest: dict) -> str:
         if p.get("code_url"):
             lines.append(f"- **代码**：{p['code_url']}")
         lines.append(f"- **核心亮点**：{p.get('highlights', '')}")
+        if p.get("perf_gain"):
+            lines.append(f"- **优化效果**：**{p['perf_gain']}**")
         lines.append(f"- **推荐理由**：{p.get('why_read', '')}")
         lines.append("")
     return "\n".join(lines)
