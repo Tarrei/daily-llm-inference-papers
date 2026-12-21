@@ -294,19 +294,22 @@ def score_paper(paper: dict) -> tuple[float, list[str]]:
     return round(score, 2), matched[:8]
 
 
-def fetch_candidates(days: int, fallback_days: int, limit: int = 25) -> dict:
+def fetch_candidates(days: int, fallback_days: int, limit: int = 30) -> dict:
     now_cst = datetime.datetime.now(CST)
     yesterday_cst = (now_cst - datetime.timedelta(days=1)).date()
+    start_date_cst = (now_cst - datetime.timedelta(days=days)).date()
+    effective_fallback = max(fallback_days, days + 3)
+    hf_days = min(days, 7)
     hf_dates = [
         (now_cst - datetime.timedelta(days=d)).strftime("%Y-%m-%d")
-        for d in range(1, fallback_days + 1)
+        for d in range(1, hf_days + 1)
     ]
 
     merged: dict[str, dict] = {}
     errors: list[str] = []
 
     try:
-        for p in fetch_arxiv(max_results=150):
+        for p in fetch_arxiv(max_results=250 if days >= 5 else 150):
             merged[p["arxiv_id"]] = p
     except Exception as e:
         errors.append(f"arXiv: {e}")
@@ -333,7 +336,7 @@ def fetch_candidates(days: int, fallback_days: int, limit: int = 25) -> dict:
         raise RuntimeError(f"All paper sources failed: {'; '.join(errors)}")
 
     primary_cutoff = now_cst - datetime.timedelta(days=days)
-    fallback_cutoff = now_cst - datetime.timedelta(days=fallback_days)
+    fallback_cutoff = now_cst - datetime.timedelta(days=effective_fallback)
 
     primary: list[dict] = []
     fallback: list[dict] = []
@@ -359,20 +362,26 @@ def fetch_candidates(days: int, fallback_days: int, limit: int = 25) -> dict:
     primary.sort(key=lambda x: (x["relevance_score"], x["hf_upvotes"], x["published"]), reverse=True)
     fallback.sort(key=lambda x: (x["relevance_score"], x["hf_upvotes"], x["published"]), reverse=True)
 
+    date_label = (
+        f"{start_date_cst.strftime('%Y-%m-%d')} ~ {yesterday_cst.strftime('%Y-%m-%d')}"
+        if days >= 5
+        else yesterday_cst.strftime("%Y-%m-%d")
+    )
+
     if len(primary) >= 5:
         selected = primary[:limit]
-        window_note = f"前一日及近 {days * 24} 小时最新论文（初筛命中 {len(primary)} 篇）"
+        window_note = f"过去 {days} 天（{date_label}）最新论文（初筛命中 {len(primary)} 篇）"
     else:
         combined = primary + fallback
         selected = combined[:limit]
         window_note = (
-            f"近 {days * 24} 小时命中 {len(primary)} 篇（可能受周末/节假日 arXiv 停更影响），"
-            f"已自动回溯近 {fallback_days} 天补充候选（共 {len(combined)} 篇）"
+            f"近 {days} 天仅命中 {len(primary)} 篇（可能受节假日 arXiv 停更影响），"
+            f"已自动回溯近 {effective_fallback} 天补充候选（共 {len(combined)} 篇）"
         )
 
     return {
         "run_date": now_cst.strftime("%Y-%m-%d"),
-        "target_date": yesterday_cst.strftime("%Y-%m-%d"),
+        "target_date": date_label,
         "window_note": window_note,
         "errors": errors,
         "total_fetched": len(merged),
@@ -696,7 +705,7 @@ def gen_feishu_sign(timestamp: str, secret: str) -> str:
 
 def build_feishu_card(digest: dict, keyword: str = "") -> dict:
     date_str = digest.get("date") or datetime.datetime.now(CST).strftime("%Y-%m-%d")
-    header_title = f"大模型推理优化与系统论文日报 | {date_str}"
+    header_title = f"大模型推理优化与系统论文周报 | {date_str}"
     if keyword and keyword not in header_title:
         header_title = f"[{keyword}] {header_title}"
 
@@ -744,7 +753,7 @@ def build_feishu_card(digest: dict, keyword: str = "") -> dict:
         "tag": "note",
         "elements": [{
             "tag": "plain_text",
-            "content": "来源：arXiv & HuggingFace Daily Papers · GitHub Actions 每日 10:00 (CST) 自动推送",
+            "content": "来源：arXiv & HuggingFace Daily Papers · GitHub Actions 每周一 10:30 (CST) 自动推送",
         }],
     })
 
@@ -760,7 +769,7 @@ def build_feishu_card(digest: dict, keyword: str = "") -> dict:
 
 def render_markdown(digest: dict) -> str:
     lines = [
-        f"# 大模型推理优化与系统论文日报 ({digest.get('date', '')})",
+        f"# 大模型推理优化与系统论文周报 ({digest.get('date', '')})",
         "",
         digest.get("summary", ""),
         "",
@@ -804,8 +813,8 @@ def push_to_feishu(card: dict, webhook_url: str, secret: str = "") -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Daily LLM Inference & Systems Papers -> Feishu")
-    parser.add_argument("--days", type=int, default=2, help="Primary lookback window in days (default: 2).")
-    parser.add_argument("--fallback-days", type=int, default=4, help="Fallback lookback days for weekends/holidays.")
+    parser.add_argument("--days", type=int, default=7, help="Primary lookback window in days (default: 7 for weekly Monday digest).")
+    parser.add_argument("--fallback-days", type=int, default=10, help="Fallback lookback days for holidays.")
     parser.add_argument("--max-papers", type=int, default=6, help="Number of papers to include (default: 6).")
     parser.add_argument("--output-dir", default="output", help="Directory to write digest artifacts.")
     parser.add_argument("--dry-run", action="store_true", help="Generate outputs without sending to Feishu.")
